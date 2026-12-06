@@ -1,0 +1,80 @@
+name: Build patched FEX (old-kernel fix for Pixel 2)
+
+# Builds FEX the way DroidDeck does (its own tools/fex/build-in-arch.sh and patches, in Arch Linux ARM)
+# with one extra patch: FEX no longer reads MIDR_EL1 / ID_AA64* directly on kernels older than 4.11,
+# where that read raises SIGILL. Needs a PUBLIC repo for the free arm64 runner.
+
+on:
+  workflow_dispatch:
+    inputs:
+      fex_version:
+        description: "FEX release tag to build"
+        type: string
+        default: "FEX-2612"
+      thunks:
+        description: "Build the host thunks (Vulkan/GL/X11/Wayland); DroidDeck's release has them"
+        type: string
+        default: "true"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 170
+    steps:
+      - name: Checkout (for the patch)
+        uses: actions/checkout@v4
+
+      - name: Get DroidDeck's FEX build tooling and add the old-kernel patch
+        run: |
+          set -e
+          git clone --depth 1 https://github.com/Droid-Deck/DroidDeck.git dd
+          echo "DroidDeck tooling at $(git -C dd rev-parse --short HEAD)"
+          cp fex-fix/0090-old-kernels-no-id-register-reads.patch dd/tools/fex/patches/
+          ls dd/tools/fex/patches | tail -4
+
+      - name: Build in Arch Linux ARM
+        env:
+          FEX_VERSION: ${{ inputs.fex_version }}
+          FEX_THUNKS: ${{ inputs.thunks == 'true' && '1' || '0' }}
+        run: |
+          set -eo pipefail
+          docker run --rm -e FEX_VERSION="$FEX_VERSION" -e FEX_EXTRA_CXXFLAGS="" -e FEX_THUNKS="$FEX_THUNKS" \
+            -v "$PWD/dd:/work" -w /work menci/archlinuxarm:base-devel bash tools/fex/build-in-arch.sh 2>&1 | tee "$GITHUB_WORKSPACE/build.log"
+          sudo chown -R "$(id -u):$(id -g)" dd
+
+      - name: Check the patch went in and the archive is complete
+        run: |
+          set -e
+          grep -q "patching file Source/Common/HostFeatures.cpp" build.log
+          ls -la dd/fex.tzst dd/fex.tzst.sha256
+          zstd -dc dd/fex.tzst > fex.tar
+          tar -tf fex.tar | grep -E "usr/local/bin/(FEX|FEXServer)$"
+          cp dd/fex.tzst dd/fex.tzst.sha256 dd/fex-files.txt . 2>/dev/null || true
+          sha256sum fex.tzst
+
+      - name: Show build errors
+        if: failure()
+        run: |
+          { echo '### FEX build errors'; echo '```'; grep -n -E 'error:|FAILED:|patch.*(FAILED|rejects)|Hunk #' build.log | head -40; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          { grep -h -E 'error:|FAILED:|Hunk #[0-9]+ FAILED' build.log || true; } | head -8 | cut -c1-400 | sed 's/%/%25/g' | while IFS= read -r line; do echo "::error title=FEX build::${line}"; done
+
+      - name: Upload build log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fex-build-log
+          path: build.log
+
+      - name: Upload patched FEX
+        uses: actions/upload-artifact@v4
+        with:
+          name: fex-patched
+          path: |
+            fex.tzst
+            fex.tzst.sha256
+            fex.tar
+            fex-files.txt
+          if-no-files-found: error
