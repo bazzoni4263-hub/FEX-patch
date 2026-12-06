@@ -1,0 +1,166 @@
+Old-kernel fix: do not read MIDR_EL1 / ID_AA64* directly when the kernel cannot emulate those reads (HWCAP_CPUID unset, Linux < 4.11).
+On such kernels (Pixel 2, 4.4) the MRS raises SIGILL and FEX died at startup. Build the feature registers from HWCAP/HWCAP2 instead.
+
+diff --git a/Source/Common/HostFeatures.cpp b/Source/Common/HostFeatures.cpp
+index f95b0b7..407985b 100644
+--- a/Source/Common/HostFeatures.cpp
++++ b/Source/Common/HostFeatures.cpp
+@@ -13,6 +13,9 @@
+ #include <FEXCore/Utils/StringUtils.h>
+ 
+ #include <charconv>
++#ifndef _WIN32
++#include <sys/auxv.h>
++#endif
+ #include <range/v3/view/split.hpp>
+ #include <range/v3/view/transform.hpp>
+ 
+@@ -661,6 +664,111 @@ namespace TPIDRRO {
+ #endif
+ 
+ 
++// Linux lets userspace read MIDR_EL1 and the ID_AA64* registers only from 4.11 on, when it started emulating the
++// trapped MRS and set HWCAP_CPUID. On an older kernel (the 4.4/4.9 Android kernels, e.g. a Pixel 2) the read raises
++// SIGILL, so FEX died at startup before it ran anything. Without HWCAP_CPUID the registers are built from HWCAP.
++[[maybe_unused]]
++static bool CanReadIDRegisters() {
++#ifdef _WIN32
++  return true;
++#else
++  constexpr uint64_t HWCAP_CPUID_BIT = 1ULL << 11;
++  return (getauxval(AT_HWCAP) & HWCAP_CPUID_BIT) != 0;
++#endif
++}
++
++#if defined(ARCHITECTURE_arm64) && !defined(_WIN32)
++class CPUFeaturesFromHWCaps final : public FEX::CPUFeatures {
++public:
++  CPUFeaturesFromHWCaps() {
++    // The bit numbers are the kernel's arm64 uapi asm/hwcap.h, which does not change.
++    const uint64_t HWCap = getauxval(AT_HWCAP);
++    const uint64_t HWCap2 = getauxval(AT_HWCAP2);
++    const auto Has = [HWCap](unsigned Bit) {
++      return ((HWCap >> Bit) & 1) != 0;
++    };
++    const auto Has2 = [HWCap2](unsigned Bit) {
++      return ((HWCap2 >> Bit) & 1) != 0;
++    };
++    // Registers are made of 4-bit fields; put Value in field number Index.
++    const auto Field = [](uint64_t Value, unsigned Index) {
++      return Value << (Index * 4);
++    };
++
++    uint64_t Isar0 {};
++    if (Has(3)) {
++      Isar0 |= Field(Has(4) ? 2 : 1, 1); // AES, PMULL
++    }
++    if (Has(5)) {
++      Isar0 |= Field(1, 2); // SHA1
++    }
++    if (Has(6)) {
++      Isar0 |= Field(Has(21) ? 2 : 1, 3); // SHA2, SHA512
++    }
++    if (Has(7)) {
++      Isar0 |= Field(1, 4); // CRC32
++    }
++    if (Has(8)) {
++      Isar0 |= Field(2, 5); // LSE atomics
++    }
++    if (Has(12)) {
++      Isar0 |= Field(1, 7); // RDM
++    }
++    if (Has(17)) {
++      Isar0 |= Field(1, 8); // SHA3
++    }
++    if (Has(18)) {
++      Isar0 |= Field(1, 9); // SM3
++    }
++    if (Has(19)) {
++      Isar0 |= Field(1, 10); // SM4
++    }
++    if (Has(20)) {
++      Isar0 |= Field(1, 11); // dot product
++    }
++    if (Has(23)) {
++      Isar0 |= Field(1, 12); // FHM
++    }
++    if (Has(27)) {
++      Isar0 |= Field(1, 13); // FlagM
++    }
++    if (Has2(16)) {
++      Isar0 |= Field(1, 15); // RNDR
++    }
++
++    uint64_t Isar1 {};
++    if (Has(16)) {
++      Isar1 |= Field(Has2(0) ? 2 : 1, 0); // DC CVAP, DC CVADP
++    }
++    if (Has(13)) {
++      Isar1 |= Field(1, 3); // JSCVT
++    }
++    if (Has(14)) {
++      Isar1 |= Field(1, 4); // FCMA
++    }
++    if (Has(15)) {
++      Isar1 |= Field(Has(26) ? 2 : 1, 5); // LRCPC, LRCPC2
++    }
++    if (Has(29)) {
++      Isar1 |= Field(1, 9); // SB
++    }
++
++    // EL0 and EL1 are AArch64. FP and AdvSIMD: 0 is supported, 1 adds half precision, 0xF is none.
++    uint64_t Pfr0 = Field(1, 0) | Field(1, 1);
++    Pfr0 |= Field(Has(0) ? (Has(9) ? 1 : 0) : 0xF, 4);
++    Pfr0 |= Field(Has(1) ? (Has(10) ? 1 : 0) : 0xF, 5);
++
++    ISAR0.SetReg(Isar0);
++    ISAR1.SetReg(Isar1);
++    PFR0.SetReg(Pfr0);
++    // DCZID_EL0 can always be read from userspace. MIDR stays 0 here; the caller takes it from sysfs if present.
++    DCZID.SetReg(Get_DCZID_EL0());
++
++    FillFeatureFlags();
++  }
++};
++#endif
++
+ FEX::CPUFeatures FetchCPUFeatures() {
+   FEX_CONFIG_OPT(CPUFeatureRegisters, CPUFEATUREREGISTERS);
+   CPUFeatures Features {};
+@@ -678,7 +786,11 @@ FEX::CPUFeatures FetchCPUFeatures() {
+     // Vixl simulator doesn't support SVE2.1.
+     Features.RemoveFeature(CPUFeatures::Feature::SVE2_1);
+ #else
+-    Features = GetCPUFeaturesFromIDRegisters();
++    if (CanReadIDRegisters()) {
++      Features = GetCPUFeaturesFromIDRegisters();
++    } else {
++      Features = CPUFeaturesFromHWCaps {};
++    }
+ #endif
+   }
+ 
+@@ -694,7 +806,9 @@ FEXCore::HostFeatures FetchHostFeatures(bool Is64BitMode) {
+   // We need to get the CPU's cache line size
+   // We expect sane targets that have correct cacheline sizes across clusters
+   __asm volatile("mrs %[ctr], ctr_el0" : [ctr] "=r"(CTR));
+-  __asm volatile("mrs %[midr], midr_el1" : [midr] "=r"(MIDR));
++  if (CanReadIDRegisters()) {
++    __asm volatile("mrs %[midr], midr_el1" : [midr] "=r"(MIDR));
++  }
+ #endif
+ 
+   FEXCore::HostFeatures HostFeatures = {
+@@ -709,6 +823,12 @@ FEXCore::HostFeatures FetchHostFeatures(bool Is64BitMode) {
+       },
+     .ProcessPID = static_cast<uint32_t>(::getpid())};
+   FillMIDRInformationViaLinux(&HostFeatures);
++#if defined(ARCHITECTURE_arm64) && !defined(VIXL_SIMULATOR)
++  if (!CanReadIDRegisters() && !HostFeatures.CPUMIDRs.empty()) {
++    // Not readable directly on this kernel; use what sysfs gave for the first core (0 if it has nothing).
++    MIDR = HostFeatures.CPUMIDRs[0];
++  }
++#endif
+   FetchHostFeatures(Features, HostFeatures, true, CTR, MIDR);
+   return HostFeatures;
+ }
